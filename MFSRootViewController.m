@@ -4,6 +4,34 @@
 #import "MFSSubmissionBanner.h"
 #import "MFSVersionPickerViewController.h"
 
+@interface MFSPasteButton : UIButton
+@property (nonatomic, strong) CALayer *pillLayer;
+@end
+
+@implementation MFSPasteButton
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    if (!self.pillLayer) {
+        self.pillLayer = [CALayer layer];
+        [self.layer insertSublayer:self.pillLayer atIndex:0];
+    }
+    const CGFloat verticalInset = 7;
+    CGRect pill = CGRectInset(self.bounds, 0, verticalInset);
+    self.pillLayer.frame = pill;
+    self.pillLayer.cornerRadius = CGRectGetHeight(pill) / 2;
+    self.pillLayer.backgroundColor = [UIColor.systemBlueColor resolvedColorWithTraitCollection:self.traitCollection].CGColor;
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection
+{
+    [super traitCollectionDidChange:previousTraitCollection];
+    [self setNeedsLayout];
+}
+
+@end
+
 @interface MFSRootViewController () <UISearchResultsUpdating, UITextFieldDelegate>
 @property NSArray<MFSInstalledApp *> *apps;
 @property NSArray<MFSInstalledApp *> *visibleApps;
@@ -96,14 +124,12 @@
 
 - (UIButton *)makePasteButton
 {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *button = [MFSPasteButton buttonWithType:UIButtonTypeSystem];
     [button setTitle:@"粘贴" forState:UIControlStateNormal];
     [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    button.backgroundColor = UIColor.systemBlueColor;
     button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
     button.titleLabel.adjustsFontForContentSizeCategory = YES;
-    button.contentEdgeInsets = UIEdgeInsetsMake(6, 14, 6, 14);
-    button.layer.cornerRadius = 22;
+    button.contentEdgeInsets = UIEdgeInsetsMake(13, 12, 13, 12);
     return button;
 }
 
@@ -150,6 +176,7 @@
     [paste setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [paste.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
     UIStackView *input = [[UIStackView alloc] initWithArrangedSubviews:@[self.linkField, paste]];
+    input.alignment = UIStackViewAlignmentCenter;
     input.spacing = 8;
     input.layoutMarginsRelativeArrangement = YES;
     input.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(4, 10, 4, 4);
