@@ -1,394 +1,332 @@
 #import "MFSRootViewController.h"
+#import "MFSAppCatalog.h"
+#import "MFSDownload.h"
+#import "MFSSubmissionBanner.h"
 #import "MFSVersionPickerViewController.h"
-#import "CoreServices.h"
-#import <SystemConfiguration/SystemConfiguration.h>
 
-@interface SKUIItemStateCenter : NSObject
-
-+ (id)defaultCenter;
-- (id)_newPurchasesWithItems:(id)items;
-- (void)_performPurchases:(id)purchases hasBundlePurchase:(_Bool)purchase withClientContext:(id)context completionBlock:(id /* block */)block;
-- (void)_performSoftwarePurchases:(id)purchases withClientContext:(id)context completionBlock:(id /* block */)block;
-
-@end
-
-@interface SKUIItem : NSObject
-- (id)initWithLookupDictionary:(id)dictionary;
-@end
-
-@interface SKUIItemOffer : NSObject
-- (id)initWithLookupDictionary:(id)dictionary;
-@end
-
-@interface SKUIClientContext : NSObject
-+ (id)defaultContext;
-@end
-
-@interface MFSRootViewController ()
-@property (nonatomic, strong) UIAlertController* progressAlert;
+@interface MFSRootViewController () <UISearchResultsUpdating, UITextFieldDelegate>
+@property NSArray<MFSInstalledApp *> *apps;
+@property NSArray<MFSInstalledApp *> *visibleApps;
+@property UITextField *linkField;
+@property BOOL isResolving;
+@property BOOL isSubmitting;
+@property UIView *feedback;
+@property (nonatomic, copy) NSString *submittedAppKey;
+@property (nonatomic, copy) NSString *submittedVersionLabel;
 @end
 
 @implementation MFSRootViewController
 
-- (void)loadView
+- (instancetype)init
 {
-	[super loadView];
-	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reloadSpecifiers) name:UIApplicationWillEnterForegroundNotification object:nil];
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
 }
 
-- (NSMutableArray*)specifiers
+- (void)viewDidLoad
 {
-	if (!_specifiers)
-	{
-		_specifiers = [NSMutableArray new];
-
-		PSSpecifier* downloadGroupSpecifier = [PSSpecifier emptyGroupSpecifier];
-		downloadGroupSpecifier.name = @"Download";
-		[_specifiers addObject:downloadGroupSpecifier];
-
-		PSSpecifier* downloadSpecifier = [PSSpecifier preferenceSpecifierNamed:@"Download" target:self set:nil get:nil detail:nil cell:PSButtonCell edit:nil];
-		downloadSpecifier.identifier = @"download";
-		[downloadSpecifier setProperty:@YES forKey:@"enabled"];
-		downloadSpecifier.buttonAction = @selector(downloadApp);
-		[_specifiers addObject:downloadSpecifier];
-
-		NSString* aboutText = [self getAboutText];
-		[downloadGroupSpecifier setProperty:aboutText forKey:@"footerText"];
-
-		PSSpecifier* installedGroupSpecifier = [PSSpecifier emptyGroupSpecifier];
-		installedGroupSpecifier.name = @"Installed Apps";
-		[_specifiers addObject:installedGroupSpecifier];
-
-		NSMutableArray* appSpecifiers = [NSMutableArray new];
-		[[LSApplicationWorkspace defaultWorkspace] enumerateApplicationsOfType:0 block:^(LSApplicationProxy* appProxy)
-		{
-			PSSpecifier* appSpecifier = [PSSpecifier preferenceSpecifierNamed:appProxy.localizedName target:self set:nil get:nil detail:nil cell:PSButtonCell edit:nil];
-			[appSpecifier setProperty:appProxy.bundleURL forKey:@"bundleURL"];
-			[appSpecifier setProperty:@YES forKey:@"enabled"];
-			appSpecifier.buttonAction = @selector(downloadAppShortcut:);
-			[appSpecifiers addObject:appSpecifier];
-		}];
-		[appSpecifiers sortUsingComparator:^NSComparisonResult(PSSpecifier* a, PSSpecifier* b)
-		{
-			return [a.name compare:b.name];
-		}];
-		[_specifiers addObjectsFromArray:appSpecifiers];
-	}
-	[(UINavigationItem*)self.navigationItem setTitle:@"MuffinStore"];
-	return _specifiers;
+    [super viewDidLoad];
+    self.title = @"MuffinStore";
+    self.view.tintColor = [UIColor systemBlueColor];
+    self.navigationController.navigationBar.prefersLargeTitles = YES;
+    UISearchController *search = [[UISearchController alloc] initWithSearchResultsController:nil];
+    search.searchBar.placeholder = @"搜索已安装的 App";
+    search.searchResultsUpdater = self;
+    search.obscuresBackgroundDuringPresentation = NO;
+    self.navigationItem.searchController = search;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+    self.definesPresentationContext = YES;
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"info.circle"] style:UIBarButtonItemStylePlain
+        target:self action:@selector(handleAbout)];
+    self.navigationItem.rightBarButtonItem.accessibilityLabel = @"关于";
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refreshApps)
+        name:UIApplicationWillEnterForegroundNotification object:nil];
+    [self refreshApps];
 }
 
-- (BOOL)isNetworkReachable
+- (void)refreshApps
 {
-	SCNetworkReachabilityRef reachability = SCNetworkReachabilityCreateWithName(NULL, "apis.bilin.eu.org");
-	SCNetworkReachabilityFlags flags;
-	BOOL reachable = NO;
-	if (SCNetworkReachabilityGetFlags(reachability, &flags))
-	{
-		BOOL isReachable = (flags & kSCNetworkFlagsReachable) != 0;
-		BOOL needsConnection = (flags & kSCNetworkFlagsConnectionRequired) != 0;
-		reachable = isReachable && !needsConnection;
-	}
-	CFRelease(reachability);
-	return reachable;
+    [MFSAppCatalog loadInstalledApps:^(NSArray<MFSInstalledApp *> *apps) {
+        self.apps = apps;
+        [self updateSearchResultsForSearchController:self.navigationItem.searchController];
+    }];
 }
 
-- (void)downloadAppShortcut:(PSSpecifier*)specifier
+- (void)updateSearchResultsForSearchController:(UISearchController *)search
 {
-	if (![self isNetworkReachable])
-	{
-		[self showAlert:@"No Internet" message:@"Please check your internet connection and try again."];
-		return;
-	}
-	NSURL* bundleURL = [specifier propertyForKey:@"bundleURL"];
-	NSDictionary* infoPlist = [NSDictionary dictionaryWithContentsOfFile:[bundleURL.path stringByAppendingPathComponent:@"Info.plist"]];
-	NSString* bundleId = infoPlist[@"CFBundleIdentifier"];
-	NSURL* url = [NSURL URLWithString:[NSString stringWithFormat:@"https://itunes.apple.com/lookup?bundleId=%@&limit=1&media=software", bundleId]];
-	NSURLRequest* request = [NSURLRequest requestWithURL:url];
-	NSURLSessionDataTask* task = [[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData* data, NSURLResponse* response, NSError* error)
-	{
-		if (error)
-		{
-			dispatch_async(dispatch_get_main_queue(), ^
-			{
-				[self showAlert:@"Error" message:error.localizedDescription];
-			});
-			return;
-		}
-		NSError* jsonError = nil;
-		NSDictionary* json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
-		if (jsonError)
-		{
-			dispatch_async(dispatch_get_main_queue(), ^
-			{
-				[self showAlert:@"JSON Error" message:jsonError.localizedDescription];
-			});
-			return;
-		}
-		NSArray* results = json[@"results"];
-		if (results.count == 0)
-		{
-			dispatch_async(dispatch_get_main_queue(), ^
-			{
-				[self showAlert:@"Error" message:@"No results found for this app."];
-			});
-			return;
-		}
-		NSDictionary* app = results[0];
-		[self getAllAppVersionIdsAndPrompt:[app[@"trackId"] longLongValue]];
-	}];
-	[task resume];
+    NSString *query = [search.searchBar.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    self.visibleApps = query.length ? [self.apps filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:
+        ^BOOL(MFSInstalledApp *app, NSDictionary *bindings) {
+            return [app.name localizedCaseInsensitiveContainsString:query] ||
+                [app.bundleIdentifier localizedCaseInsensitiveContainsString:query];
+        }]] : self.apps;
+    [self.tableView reloadData];
 }
 
-- (NSString*)getAboutText
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-	return @"MuffinStore v1.3\nMade by Mineek\nApp Icon designed by Kate\nhttps://github.com/mineek/MuffinStore";
+    return section == 0 ? !self.navigationItem.searchController.isActive : MAX(1, self.visibleApps.count);
 }
 
-- (void)showAlert:(NSString*)title message:(NSString*)message
+- (UIView *)tableView:(UITableView *)tableView viewForHeaderInSection:(NSInteger)section
 {
-	dispatch_async(dispatch_get_main_queue(), ^
-	{
-		UIAlertController* alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
-		UIAlertAction* okAction = [UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil];
-		[alert addAction:okAction];
-		[self presentViewController:alert animated:YES completion:nil];
-	});
+    if (section == 0 || !self.apps) { return nil; }
+    UILabel *title = [self makeHomeCaption:@"已安装"];
+    title.accessibilityTraits |= UIAccessibilityTraitHeader;
+    UILabel *count = [self makeHomeCaption:[NSString stringWithFormat:@"%lu 个", (unsigned long)self.visibleApps.count]];
+    count.textAlignment = NSTextAlignmentRight;
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title, count]];
+    header.layoutMarginsRelativeArrangement = YES;
+    header.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(10, 20, 6, 20);
+    return header;
 }
 
-- (void)showDownloadProgressWithMessage:(NSString*)message
+- (UILabel *)makeHomeCaption:(NSString *)text
 {
-	dispatch_async(dispatch_get_main_queue(), ^
-	{
-		if (self.progressAlert)
-		{
-			self.progressAlert.message = message;
-			return;
-		}
-		self.progressAlert = [UIAlertController alertControllerWithTitle:@"Downloading" message:message preferredStyle:UIAlertControllerStyleAlert];
-		UIActivityIndicatorView* indicator = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-		indicator.translatesAutoresizingMaskIntoConstraints = NO;
-		[indicator startAnimating];
-		[self.progressAlert.view addSubview:indicator];
-		[NSLayoutConstraint activateConstraints:@[
-			[indicator.centerXAnchor constraintEqualToAnchor:self.progressAlert.view.centerXAnchor],
-			[indicator.bottomAnchor constraintEqualToAnchor:self.progressAlert.view.bottomAnchor constant:-20]
-		]];
-		[self presentViewController:self.progressAlert animated:YES completion:nil];
-	});
+    UILabel *caption = [UILabel new];
+    caption.text = text;
+    caption.textColor = UIColor.secondaryLabelColor;
+    caption.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    caption.adjustsFontForContentSizeCategory = YES;
+    caption.numberOfLines = 0;
+    return caption;
 }
 
-- (void)dismissDownloadProgress
+- (UIButton *)makePasteButton
 {
-	dispatch_async(dispatch_get_main_queue(), ^
-	{
-		if (self.progressAlert)
-		{
-			[self.progressAlert dismissViewControllerAnimated:YES completion:nil];
-			self.progressAlert = nil;
-		}
-	});
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:@"粘贴" forState:UIControlStateNormal];
+    [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    button.backgroundColor = UIColor.systemBlueColor;
+    button.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    button.titleLabel.adjustsFontForContentSizeCategory = YES;
+    button.contentEdgeInsets = UIEdgeInsetsMake(6, 14, 6, 14);
+    button.layer.cornerRadius = 22;
+    return button;
 }
 
-- (void)getAllAppVersionIdsFromServer:(long long)appId
+- (UITableViewCell *)makeLinkCell
 {
-	if (![self isNetworkReachable])
-	{
-		[self showAlert:@"No Internet" message:@"Please check your internet connection and try again."];
-		return;
-	}
-	NSString* serverURL = @"https://apis.bilin.eu.org/history/";
-	NSURL* url = [NSURL URLWithString:[NSString stringWithFormat:@"%@%lld", serverURL, appId]];
-	NSURLRequest* request = [NSURLRequest requestWithURL:url];
-	NSURLSessionDataTask* task = [[NSURLSession sharedSession] dataTaskWithRequest:request completionHandler:^(NSData* data, NSURLResponse* response, NSError* error)
-	{
-		if (error)
-		{
-			dispatch_async(dispatch_get_main_queue(), ^
-			{
-				[self showAlert:@"Error" message:error.localizedDescription];
-			});
-			return;
-		}
-		NSError* jsonError = nil;
-		NSDictionary* json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
-		if (jsonError)
-		{
-			dispatch_async(dispatch_get_main_queue(), ^
-			{
-				[self showAlert:@"JSON Error" message:jsonError.debugDescription];
-			});
-			return;
-		}
-		NSArray* versionIds = json[@"data"];
-		if (versionIds.count == 0)
-		{
-			dispatch_async(dispatch_get_main_queue(), ^
-			{
-				[self showAlert:@"Error" message:@"No version IDs found. The server may not have records for this app."];
-			});
-			return;
-		}
-		dispatch_async(dispatch_get_main_queue(), ^
-		{
-			MFSVersionPickerViewController* picker = [[MFSVersionPickerViewController alloc] initWithVersions:versionIds completion:^(NSDictionary* selectedVersion)
-			{
-				[self downloadAppWithAppId:appId versionId:[selectedVersion[@"external_identifier"] longLongValue]];
-			}];
-			UINavigationController* nav = [[UINavigationController alloc] initWithRootViewController:picker];
-			nav.modalPresentationStyle = UIModalPresentationFormSheet;
-			if (@available(iOS 15.0, *))
-			{
-					id sheet = [nav performSelector:@selector(sheetPresentationController)];
-					Class detentClass = NSClassFromString(@"UISheetPresentationControllerDetent");
-					if (sheet && detentClass)
-					{
-						id medium = [detentClass performSelector:@selector(mediumDetent)];
-						id large = [detentClass performSelector:@selector(largeDetent)];
-						if (medium && large)
-						{
-							[sheet setValue:@[medium, large] forKey:@"detents"];
-							[sheet setValue:@YES forKey:@"prefersGrabberVisible"];
-						}
-					}
-			}
-			[self presentViewController:nav animated:YES completion:nil];
-		});
-	}];
-	[task resume];
+    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UILabel *hint = [self makeHomeCaption:@"也可以直接输入数字 ID，例如 284882215"];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[[self makeLinkTitle], [self makeLinkInput], hint]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 8;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:stack];
+    UILayoutGuide *margins = cell.contentView.layoutMarginsGuide;
+    [NSLayoutConstraint activateConstraints:@[[stack.topAnchor constraintEqualToAnchor:margins.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:margins.bottomAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:margins.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:margins.trailingAnchor]]];
+    return cell;
 }
 
-- (void)promptForVersionId:(long long)appId
+- (UIView *)makeLinkTitle
 {
-	dispatch_async(dispatch_get_main_queue(), ^
-	{
-		UIAlertController* versionAlert = [UIAlertController alertControllerWithTitle:@"Version ID" message:@"Enter the version ID of the app you want to download" preferredStyle:UIAlertControllerStyleAlert];
-		[versionAlert addTextFieldWithConfigurationHandler:^(UITextField* textField)
-		{
-			textField.placeholder = @"Version ID";
-			textField.keyboardType = UIKeyboardTypeNumberPad;
-		}];
-		UIAlertAction* downloadAction = [UIAlertAction actionWithTitle:@"Download" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action)
-		{
-			long long versionId = [versionAlert.textFields.firstObject.text longLongValue];
-			[self downloadAppWithAppId:appId versionId:versionId];
-		}];
-		[versionAlert addAction:downloadAction];
-		UIAlertAction* cancelAction = [UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil];
-		[versionAlert addAction:cancelAction];
-		[self presentViewController:versionAlert animated:YES completion:nil];
-	});
+    UILabel *title = [UILabel new];
+    title.text = @"从 App Store 链接下载";
+    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    title.adjustsFontForContentSizeCategory = YES;
+    title.numberOfLines = 0;
+    title.accessibilityTraits |= UIAccessibilityTraitHeader;
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"link"]];
+    icon.tintColor = UIColor.systemBlueColor;
+    [icon setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *heading = [[UIStackView alloc] initWithArrangedSubviews:@[icon, title]];
+    heading.alignment = UIStackViewAlignmentCenter;
+    heading.spacing = 8;
+    return heading;
 }
 
-- (void)getAllAppVersionIdsAndPrompt:(long long)appId
+- (UIView *)makeLinkInput
 {
-	dispatch_async(dispatch_get_main_queue(), ^
-	{
-		UIAlertController* promptAlert = [UIAlertController alertControllerWithTitle:@"Version Selection" message:@"Choose how to select the app version to download." preferredStyle:UIAlertControllerStyleAlert];
-		UIAlertAction* serverAction = [UIAlertAction actionWithTitle:@"Browse Version List" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action)
-		{
-			[self getAllAppVersionIdsFromServer:appId];
-		}];
-		[promptAlert addAction:serverAction];
-		UIAlertAction* manualAction = [UIAlertAction actionWithTitle:@"Enter Version ID Manually" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action)
-		{
-			[self promptForVersionId:appId];
-		}];
-		[promptAlert addAction:manualAction];
-		UIAlertAction* cancelAction = [UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil];
-		[promptAlert addAction:cancelAction];
-		[self presentViewController:promptAlert animated:YES completion:nil];
-	});
+    if (!self.linkField) { self.linkField = [self makeLinkField]; }
+    UIButton *paste = [self makePasteButton];
+    [paste addTarget:self action:@selector(handlePaste) forControlEvents:UIControlEventTouchUpInside];
+    [paste setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [paste.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    UIStackView *input = [[UIStackView alloc] initWithArrangedSubviews:@[self.linkField, paste]];
+    input.spacing = 8;
+    input.layoutMarginsRelativeArrangement = YES;
+    input.directionalLayoutMargins = NSDirectionalEdgeInsetsMake(4, 10, 4, 4);
+    input.backgroundColor = UIColor.tertiarySystemFillColor;
+    input.layer.cornerRadius = 12;
+    return input;
 }
 
-- (void)downloadAppWithAppId:(long long)appId versionId:(long long)versionId
+- (UITextField *)makeLinkField
 {
-	if (![self isNetworkReachable])
-	{
-		[self showAlert:@"No Internet" message:@"Please check your internet connection and try again."];
-		return;
-	}
-	[self showDownloadProgressWithMessage:@"Initiating download…"];
-	NSString* adamId = [NSString stringWithFormat:@"%lld", appId];
-	NSString* pricingParameters = @"pricingParameter";
-	NSString* appExtVrsId = [NSString stringWithFormat:@"%lld", versionId];
-	NSString* installed = @"0";
-	NSString* offerString = nil;
-	if (versionId == 0)
-	{
-		offerString = [NSString stringWithFormat:@"productType=C&price=0&salableAdamId=%@&pricingParameters=%@&clientBuyId=1&installed=%@&trolled=1", adamId, pricingParameters, installed];
-	}
-	else
-	{
-		offerString = [NSString stringWithFormat:@"productType=C&price=0&salableAdamId=%@&pricingParameters=%@&appExtVrsId=%@&clientBuyId=1&installed=%@&trolled=1", adamId, pricingParameters, appExtVrsId, installed];
-	}
-	NSDictionary* offerDict = @{@"buyParams": offerString};
-	NSDictionary* itemDict = @{@"_itemOffer": adamId};
-	SKUIItemOffer* offer = [[SKUIItemOffer alloc] initWithLookupDictionary:offerDict];
-	SKUIItem* item = [[SKUIItem alloc] initWithLookupDictionary:itemDict];
-	[item setValue:offer forKey:@"_itemOffer"];
-	[item setValue:@"iosSoftware" forKey:@"_itemKindString"];
-	if (versionId != 0)
-	{
-		[item setValue:@(versionId) forKey:@"_versionIdentifier"];
-	}
-	SKUIItemStateCenter* center = [SKUIItemStateCenter defaultCenter];
-	NSArray* items = @[item];
-	dispatch_async(dispatch_get_main_queue(), ^
-	{
-		[self showDownloadProgressWithMessage:@"Purchase request sent. The download will begin in the background."];
-		[center _performPurchases:[center _newPurchasesWithItems:items] hasBundlePurchase:0 withClientContext:[SKUIClientContext defaultContext] completionBlock:^(id arg1)
-		{
-			[self dismissDownloadProgress];
-		}];
-	});
+    UITextField *field = [UITextField new];
+    field.placeholder = @"apps.apple.com/app/id…";
+    field.accessibilityLabel = @"App Store 链接或数字 ID";
+    [field setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    field.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    field.adjustsFontForContentSizeCategory = YES;
+    field.keyboardType = UIKeyboardTypeURL;
+    field.returnKeyType = UIReturnKeyGo;
+    field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    field.autocorrectionType = UITextAutocorrectionTypeNo;
+    field.clearButtonMode = UITextFieldViewModeWhileEditing;
+    field.delegate = self;
+    return field;
 }
 
-- (void)downloadAppWithLink:(NSString*)link
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
-	if (![self isNetworkReachable])
-	{
-		[self showAlert:@"No Internet" message:@"Please check your internet connection and try again."];
-		return;
-	}
-	NSString* targetAppIdParsed = nil;
-	if ([link containsString:@"id"])
-	{
-		NSArray* components = [link componentsSeparatedByString:@"id"];
-		if (components.count < 2)
-		{
-			[self showAlert:@"Error" message:@"Invalid link"];
-			return;
-		}
-		NSArray* idComponents = [components[1] componentsSeparatedByString:@"?"];
-		targetAppIdParsed = idComponents[0];
-	}
-	else
-	{
-		[self showAlert:@"Error" message:@"Invalid link"];
-		return;
-	}
-	dispatch_async(dispatch_get_main_queue(), ^
-	{
-		[self getAllAppVersionIdsAndPrompt:[targetAppIdParsed longLongValue]];
-	});
+    if (indexPath.section == 0) { return [self makeLinkCell]; }
+    if (self.visibleApps.count == 0) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.textLabel.text = !self.apps ? @"正在读取已安装的 App…" :
+            (self.apps.count ? @"没有匹配的 App" : @"没有找到已安装的 App");
+        cell.textLabel.textColor = UIColor.secondaryLabelColor;
+        cell.textLabel.numberOfLines = 0;
+        cell.textLabel.adjustsFontForContentSizeCategory = YES;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    return [self appCellAtIndexPath:indexPath];
 }
 
-- (void)downloadApp
+- (UITableViewCell *)appCellAtIndexPath:(NSIndexPath *)indexPath
 {
-	UIAlertController* linkAlert = [UIAlertController alertControllerWithTitle:@"App Link" message:@"Enter the App Store link to the app you want to download" preferredStyle:UIAlertControllerStyleAlert];
-	[linkAlert addTextFieldWithConfigurationHandler:^(UITextField* textField)
-	{
-		textField.placeholder = @"https://apps.apple.com/app/idXXXXXXXXX";
-	}];
-	UIAlertAction* downloadAction = [UIAlertAction actionWithTitle:@"Continue" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action)
-	{
-		[self downloadAppWithLink:linkAlert.textFields.firstObject.text];
-	}];
-	[linkAlert addAction:downloadAction];
-	UIAlertAction* cancelAction = [UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil];
-	[linkAlert addAction:cancelAction];
-	[self presentViewController:linkAlert animated:YES completion:nil];
+    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:@"App"] ?:
+        [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"App"];
+    MFSInstalledApp *app = self.visibleApps[indexPath.row];
+    UIListContentConfiguration *content = [UIListContentConfiguration subtitleCellConfiguration];
+    content.text = app.name;
+    BOOL isSubmitted = self.submittedVersionLabel.length && [app.bundleIdentifier isEqualToString:self.submittedAppKey];
+    content.secondaryText = isSubmitted ? [NSString stringWithFormat:@"%@ → %@", app.installedVersion ?: @"—", self.submittedVersionLabel] : app.installedVersion;
+    content.image = [UIImage systemImageNamed:@"app.fill"];
+    content.imageProperties.reservedLayoutSize = CGSizeMake(40, 40);
+    content.imageProperties.maximumSize = CGSizeMake(40, 40);
+    content.imageProperties.cornerRadius = 9;
+    cell.contentConfiguration = content;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.accessibilityHint = @"查看历史版本";
+    [MFSAppCatalog loadIconForApp:app completion:^(UIImage *icon) {
+        NSIndexPath *current = [self.tableView indexPathForCell:cell];
+        if (!icon || current.section != 1 || current.row >= self.visibleApps.count || self.visibleApps[current.row] != app) { return; }
+        content.image = icon;
+        cell.contentConfiguration = content;
+    }];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section != 1 || indexPath.row >= self.visibleApps.count || self.isResolving || self.isSubmitting) { return; }
+    MFSInstalledApp *app = self.visibleApps[indexPath.row];
+    [self openPickerForApp:app storeID:app.storeID];
+}
+
+- (void)handlePaste
+{
+    NSString *text = UIPasteboard.generalPasteboard.string;
+    if (!text.length) { [self showMessage:@"剪贴板里没有文本" title:@"粘贴链接"]; return; }
+    self.linkField.text = text;
+    [self textFieldShouldReturn:self.linkField];
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)field
+{
+    if (self.isResolving || self.isSubmitting) { return NO; }
+    long long storeID = [MFSAppCatalog storeIDFromInput:field.text];
+    if (storeID <= 0) {
+        [self showMessage:@"请输入 App Store 链接或有效的数字 ID。" title:@"链接或 ID 无效"];
+        return NO;
+    }
+    [field resignFirstResponder];
+    [self openPickerForApp:nil storeID:storeID];
+    return YES;
+}
+
+- (void)handleAbout
+{
+    NSString *version = NSBundle.mainBundle.infoDictionary[@"CFBundleVersion"];
+    [self showMessage:[NSString stringWithFormat:@"版本 %@\n由 Mineek 开发\n图标由 Carmen 设计\ngithub.com/mineek/MuffinStore", version ?: @""]
+                title:@"MuffinStore"];
+}
+
+- (UIViewController *)activePresenter
+{
+    UIViewController *presenter = self.navigationController ?: self;
+    while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed) {
+        presenter = presenter.presentedViewController;
+    }
+    return presenter;
+}
+
+- (void)showMessage:(NSString *)message title:(NSString *)title
+{
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [[self activePresenter] presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)openPickerForApp:(MFSInstalledApp *)app storeID:(long long)storeID
+{
+    self.isResolving = YES;
+    NSString *name = app.name ?: [NSString stringWithFormat:@"App %lld", storeID];
+    __block long long resolvedID = storeID;
+    __weak typeof(self) weakSelf = self;
+    MFSVersionPickerViewController *picker = [[MFSVersionPickerViewController alloc]
+        initWithAppName:name installedVersion:app.installedVersion installedVersionID:app.installedVersionID.stringValue
+        completion:^(NSDictionary *selected) {
+            [weakSelf submitStoreID:resolvedID version:selected app:app];
+        }];
+    __weak MFSVersionPickerViewController *weakPicker = picker;
+    void (^load)(void) = ^{
+        if (resolvedID > 0) { [weakSelf loadVersionsForPicker:weakPicker storeID:resolvedID]; return; }
+        [MFSAppCatalog resolveStoreIDForApp:app completion:^(long long identifier, NSError *error) {
+            resolvedID = identifier;
+            if (error) { [weakPicker showLoadingError:error.localizedDescription]; return; }
+            [weakSelf loadVersionsForPicker:weakPicker storeID:resolvedID];
+        }];
+    };
+    picker.onRetry = load;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    if (@available(iOS 15.0, *)) { nav.sheetPresentationController.prefersGrabberVisible = YES; }
+    [[self activePresenter] presentViewController:nav animated:YES completion:^{
+        self.isResolving = NO;
+        load();
+    }];
+}
+
+- (void)loadVersionsForPicker:(MFSVersionPickerViewController *)picker storeID:(long long)storeID
+{
+    [MFSAppCatalog loadVersionsForStoreID:storeID completion:^(NSArray *versions, NSError *error) {
+        if (error) { [picker showLoadingError:error.localizedDescription]; return; }
+        [picker updateVersions:versions];
+    }];
+}
+
+- (void)submitStoreID:(long long)storeID version:(NSDictionary *)version app:(MFSInstalledApp *)app
+{
+    long long versionID = [version[@"external_identifier"] longLongValue];
+    if (self.isSubmitting || storeID <= 0 || versionID <= 0) {
+        [self showMessage:@"请确认应用和版本 ID 后再试。" title:@"无法提交下载"];
+        return;
+    }
+    self.isSubmitting = YES;
+    BOOL dispatched = MFSSubmitDownload(storeID, versionID);
+    self.isSubmitting = NO;
+    if (!dispatched) {
+        [self showMessage:@"系统下载服务当前不可用。" title:@"无法提交下载"];
+        return;
+    }
+    NSString *target = version[@"bundle_version"] ?: [NSString stringWithFormat:@"ID %lld", versionID];
+    self.submittedAppKey = app.bundleIdentifier;
+    self.submittedVersionLabel = target;
+    [self.tableView reloadData];
+    [self.feedback removeFromSuperview];
+    NSString *name = app.name ?: [NSString stringWithFormat:@"App %lld", storeID];
+    self.feedback = MFSShowSubmissionBanner(self.navigationController.view, name, target);
 }
 
 @end

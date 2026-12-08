@@ -1,11 +1,16 @@
 #import <UIKit/UIKit.h>
 
-typedef void (^MFSVersionPickerCompletion)(NSDictionary* selectedVersion);
+typedef void (^MFSVersionPickerCompletion)(NSDictionary *selectedVersion);
 
 @interface MFSVersionPickerViewController : UITableViewController
 
-@property (nonatomic, copy) MFSVersionPickerCompletion completionHandler;
+@property (nonatomic, copy) void (^onRetry)(void);
 
-- (instancetype)initWithVersions:(NSArray*)versions completion:(MFSVersionPickerCompletion)completion;
+- (instancetype)initWithAppName:(NSString *)appName
+               installedVersion:(NSString *)installedVersion
+             installedVersionID:(NSString *)installedVersionID
+                      completion:(MFSVersionPickerCompletion)completion;
+- (void)updateVersions:(NSArray *)versions;
+- (void)showLoadingError:(NSString *)message;
 
 @end
